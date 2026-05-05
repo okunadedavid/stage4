@@ -1,0 +1,26 @@
+events {}
+
+http {
+  log_format custom '$time_iso8601 | $status | ${request_time}s | $upstream_addr | $request';
+
+  access_log /var/log/nginx/access.log custom;
+
+  server {
+    listen 80;
+
+    location / {
+      proxy_pass http://app:{{ service.port }};
+      proxy_read_timeout {{ nginx.proxy_timeout }};
+
+      add_header X-Deployed-By swiftdeploy;
+      proxy_set_header X-Mode $upstream_http_x_mode;
+    }
+
+    error_page 502 503 504 /error.json;
+
+    location = /error.json {
+      default_type application/json;
+      return 500 '{"error":"bad gateway","code":500,"service":"app","contact":"admin"}';
+    }
+  }
+}

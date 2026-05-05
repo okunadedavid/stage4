@@ -1,0 +1,40 @@
+version: "3.8"
+
+services:
+  app:
+    image: swift-deploy-1-node:latest
+    environment:
+      - MODE=stable
+      - APP_VERSION=v1
+      - APP_PORT=3000
+    networks:
+      - swiftdeploy-net
+    restart: always
+    volumes:
+      - logs:/app/logs
+    cap_drop:
+      - ALL
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:3000/healthz"]
+      interval: 5s
+      timeout: 2s
+      retries: 5
+
+  nginx:
+    image: nginx:latest
+    ports:
+      - "8080:80"
+    volumes:
+      - ./generated/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - swiftdeploy-net
+    depends_on:
+      app:
+        condition: service_healthy
+
+networks:
+  swiftdeploy-net:
+    driver: bridge
+
+volumes:
+  logs:

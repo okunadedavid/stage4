@@ -1,0 +1,276 @@
+#!/usr/bin/env python3
+
+import argparse
+import yaml
+import os
+import sys
+import subprocess
+import socket
+import time
+import requests
+from jinja2 import Environment, FileSystemLoader
+
+BASE_DIR = os.getcwd()
+MANIFEST_FILE = os.path.join(BASE_DIR, "manifest.yaml")
+GENERATED_DIR = os.path.join(BASE_DIR, "generated")
+TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
+
+DOCKER_COMPOSE_FILE = os.path.join(GENERATED_DIR, "docker-compose.yml")
+NGINX_CONF_FILE = os.path.join(GENERATED_DIR, "nginx.conf")
+
+
+# ----------------------------
+# UTILITIES
+# ----------------------------
+
+def run_cmd(cmd, check=False):
+    try:
+        result = subprocess.run(cmd, shell=True, capture_output=True, text=True)
+        if check and result.returncode != 0:
+            print(result.stderr)
+            sys.exit(1)
+        return result
+    except Exception as e:
+        print(f"Command failed: {e}")
+        sys.exit(1)
+
+
+def load_manifest():
+    if not os.path.exists(MANIFEST_FILE):
+        print("[FAIL] manifest.yaml not found")
+        sys.exit(1)
+
+    try:
+        with open(MANIFEST_FILE, "r") as f:
+            return yaml.safe_load(f)
+    except Exception as e:
+        print(f"[FAIL] Invalid YAML: {e}")
+        sys.exit(1)
+
+
+def exit_fail(message=None):
+    if message:
+        print(f"[FAIL] {message}")
+    sys.exit(1)
+
+
+def ensure_generated_dir():
+    os.makedirs(GENERATED_DIR, exist_ok=True)
+
+
+def render_template(template_name, context):
+    env = Environment(loader=FileSystemLoader(TEMPLATES_DIR))
+    template = env.get_template(template_name)
+    return template.render(context)
+
+
+def write_file(path, content):
+    with open(path, "w") as f:
+        f.write(content)
+
+
+# ----------------------------
+# INIT
+# ----------------------------
+
+def init():
+    manifest = load_manifest()
+    ensure_generated_dir()
+
+    context = {
+        "service": manifest["services"],
+        "nginx": manifest["nginx"],
+        "network": manifest["network"]
+    }
+
+    docker_compose = render_template("docker-compose.yml.j2", context)
+    nginx_conf = render_template("nginx.conf.j2", context)
+
+    write_file(DOCKER_COMPOSE_FILE, docker_compose)
+    write_file(NGINX_CONF_FILE, nginx_conf)
+
+    print("[OK] Generated docker-compose.yml and nginx.conf")
+
+
+# ----------------------------
+# VALIDATE
+# ----------------------------
+
+def validate():
+    status = True
+
+    # 1. manifest exists + valid YAML
+    try:
+        manifest = load_manifest()
+        print("[PASS] manifest.yaml exists and valid")
+    except:
+        print("[FAIL] manifest.yaml invalid")
+        return exit_fail()
+
+    # 2. required fields
+    try:
+        required = ["services", "nginx", "network"]
+        for r in required:
+            if r not in manifest or not manifest[r]:
+                raise Exception(f"{r} missing")
+
+        print("[PASS] required fields present")
+    except Exception as e:
+        exit_fail(f"manifest.yml invalid: {e}")
+
+    # 3. docker image exists
+    image = manifest["services"]["image"]
+    result = run_cmd(f"docker image inspect {image}")
+    if result.returncode == 0:
+        print("[PASS] docker image exists locally")
+    else:
+        print("[FAIL] docker image not found")
+        status = False
+
+    # 4. nginx port availability
+    port = int(manifest["nginx"]["port"])
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("0.0.0.0", port))
+        print("[PASS] nginx port available")
+    except:
+        print("[FAIL] nginx port already in use")
+        status = False
+    finally:
+        sock.close()
+
+    # 5. nginx config validity
+    init()
+    result = run_cmd(f"nginx -t -c {NGINX_CONF_FILE}")
+    if result.returncode == 0:
+        print("[PASS] nginx config valid")
+    else:
+        print("[FAIL] nginx config invalid")
+        status = False
+
+    if not status:
+        sys.exit(1)
+
+
+# ----------------------------
+# DEPLOY
+# ----------------------------
+
+def wait_for_health(port, timeout=60):
+    start = time.time()
+    url = f"http://localhost:{port}/healthz"
+
+    while time.time() - start < timeout:
+        try:
+            r = requests.get(url, timeout=2)
+            if r.status_code == 200:
+                print("[OK] Service healthy")
+                return True
+        except:
+            pass
+
+        print("Waiting for health...")
+        time.sleep(2)
+
+    print("[FAIL] Health check timeout")
+    return False
+
+
+def deploy():
+    validate()
+    init()
+
+    run_cmd(f"docker compose -f {DOCKER_COMPOSE_FILE} up -d", check=True)
+
+    manifest = load_manifest()
+    port = manifest["nginx"]["port"]
+
+    if not wait_for_health(port):
+        sys.exit(1)
+
+
+# ----------------------------
+# PROMOTE
+# ----------------------------
+
+def update_manifest_mode(new_mode):
+    manifest = load_manifest()
+    manifest["services"]["mode"] = new_mode
+
+    with open(MANIFEST_FILE, "w") as f:
+        yaml.dump(manifest, f)
+
+    print(f"[OK] Updated mode → {new_mode}")
+
+
+def promote(mode):
+    if mode not in ["stable", "canary"]:
+        print("Invalid mode. Use stable or canary")
+        sys.exit(1)
+
+    update_manifest_mode(mode)
+    init()
+
+    run_cmd(f"docker compose -f {DOCKER_COMPOSE_FILE} up -d --no-deps app", check=True)
+
+    manifest = load_manifest()
+    port = manifest["nginx"]["port"]
+
+    if not wait_for_health(port):
+        sys.exit(1)
+
+    print(f"[OK] Promoted to {mode}")
+
+
+# ----------------------------
+# TEARDOWN
+# ----------------------------
+
+def teardown(clean=False):
+    if os.path.exists(DOCKER_COMPOSE_FILE):
+        run_cmd(f"docker compose -f {DOCKER_COMPOSE_FILE} down -v", check=True)
+
+    if clean and os.path.exists(GENERATED_DIR):
+        for f in os.listdir(GENERATED_DIR):
+            os.remove(os.path.join(GENERATED_DIR, f))
+        print("[OK] Cleaned generated files")
+
+    print("[OK] Teardown complete")
+
+
+# ----------------------------
+# CLI
+# ----------------------------
+
+def main():
+    parser = argparse.ArgumentParser(prog="swiftdeploy")
+    subparsers = parser.add_subparsers(dest="command")
+
+    subparsers.add_parser("init")
+    subparsers.add_parser("validate")
+    subparsers.add_parser("deploy")
+
+    promote_parser = subparsers.add_parser("promote")
+    promote_parser.add_argument("mode")
+
+    teardown_parser = subparsers.add_parser("teardown")
+    teardown_parser.add_argument("--clean", action="store_true")
+
+    args = parser.parse_args()
+
+    if args.command == "init":
+        init()
+    elif args.command == "validate":
+        validate()
+    elif args.command == "deploy":
+        deploy()
+    elif args.command == "promote":
+        promote(args.mode)
+    elif args.command == "teardown":
+        teardown(args.clean)
+    else:
+        parser.print_help()
+
+
+if __name__ == "__main__":
+    main()
